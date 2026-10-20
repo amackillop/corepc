@@ -1,3 +1,11 @@
+# 0.3.8 - 2026-10-21
+
+* Backport: Upgrade a few dependencies to fix recent RUSTSEC advisories (see [#730](https://git.rust-bitcoin.org/rust-bitcoin/corepc/pulls/730)
+  and [#732](https://git.rust-bitcoin.org/rust-bitcoin/corepc/pulls/732)
+* Backport: Flush requests before reading responses [#705](https://git.rust-bitcoin.org/rust-bitcoin/corepc/pulls/705)
+* Backport: Retry requests on a stale socket when request-sending fails [#692](https://git.rust-bitcoin.org/rust-bitcoin/corepc/pulls/692)
+* Backport: Ensure a cancelled request can't stall non-pipelined reqs [#695](https://git.rust-bitcoin.org/rust-bitcoin/corepc/pulls/695)
+
 # 0.3.7 - 2026-05-28
 
 * Some pipeline fixes in `bitreq` [#584](https://github.com/rust-bitcoin/corepc/pull/584)
