@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 #[cfg(feature = "async")]
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "async")]
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Instant;
 
 #[cfg(all(feature = "async", feature = "proxy"))]
 use tokio::io::AsyncReadExt;
 #[cfg(feature = "async")]
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 #[cfg(feature = "async")]
 use tokio::net::TcpStream as AsyncTcpStream;
 #[cfg(feature = "async")]
@@ -222,6 +222,16 @@ impl AsyncWrite for AsyncHttpStream {
 const MAX_SEND_PERMITS: isize = isize::MAX;
 
 #[cfg(feature = "async")]
+fn noop_waker() -> Waker {
+    const fn raw_waker() -> RawWaker {
+        fn noop(_: *const ()) {}
+        fn clone(_: *const ()) -> RawWaker { raw_waker() }
+        RawWaker::new(core::ptr::null(), &RawWakerVTable::new(clone, noop, noop, noop))
+    }
+    unsafe { Waker::from_raw(raw_waker()) }
+}
+
+#[cfg(feature = "async")]
 struct AsyncConnectionState {
     write: AsyncMutex<WriteHalf<AsyncHttpStream>>,
     read: AsyncMutex<tokio::io::BufReader<ReadHalf<AsyncHttpStream>>>,
@@ -425,29 +435,6 @@ impl AsyncConnection {
 
             let mut read = None;
             let mut write = None;
-            if !request.config.pipelining {
-                // If we're not pipelining, wait for any existing pipelined requests to complete.
-                // Specifically, wait until we have both locks and either we're going to build a
-                // new connection (because `permits` is exhausted/poisoned) or there are no
-                // pending readers (because `next_request_id` and `readable_request_id` are the
-                // same).
-                read = Some(Self::timeout(request.timeout_at, conn.read.lock()).await?);
-                write = Some(Self::timeout(request.timeout_at, conn.write.lock()).await?);
-                while {
-                    let next_read = conn.readable_request_id.load(Ordering::Relaxed);
-                    let next_request = conn.next_request_id.load(Ordering::Relaxed);
-                    let has_open_request = next_read < next_request;
-                    let permits_alive = conn.permits.load(Ordering::Relaxed) > 0;
-                    permits_alive && has_open_request
-                } {
-                    read.take();
-                    write.take();
-                    tokio::task::yield_now().await;
-                    read = Some(Self::timeout(request.timeout_at, conn.read.lock()).await?);
-                    write = Some(Self::timeout(request.timeout_at, conn.write.lock()).await?);
-                }
-            }
-
             macro_rules! retry_new_connection {
                 (CONNECTION_STATE_UNDEFINED) => {
                     // The connection may next return bytes for a request which timed out, thus no
@@ -476,6 +463,33 @@ impl AsyncConnection {
                 };
             }
 
+            if !request.config.pipelining {
+                // If we're not pipelining, wait for any existing pipelined requests to complete.
+                // Specifically, wait until we have both locks and either we're going to build a
+                // new connection (because `permits` is exhausted/poisoned) or there are no
+                // pending readers (because `next_request_id` and `readable_request_id` are the
+                // same).
+                write = Some(Self::timeout(request.timeout_at, conn.write.lock()).await?);
+                read = Some(Self::timeout(request.timeout_at, conn.read.lock()).await?);
+                while {
+                    let next_read = conn.readable_request_id.load(Ordering::Relaxed);
+                    let next_request = conn.next_request_id.load(Ordering::Relaxed);
+                    let dropped_request = conn.min_dropped_reader_id.load(Ordering::Relaxed);
+                    if dropped_request <= next_request {
+                        retry_new_connection!(CONNECTION_STILL_READABLE, write);
+                    }
+                    let has_open_request = next_read < next_request;
+                    let permits_alive = conn.permits.load(Ordering::Relaxed) > 0;
+                    permits_alive && has_open_request
+                } {
+                    write.take();
+                    read.take();
+                    tokio::task::yield_now().await;
+                    write = Some(Self::timeout(request.timeout_at, conn.write.lock()).await?);
+                    read = Some(Self::timeout(request.timeout_at, conn.read.lock()).await?);
+                }
+            }
+
             let request_id;
             let mut this_request =
                 PendingReader { min_dropped_reader_id: &conn.min_dropped_reader_id, id: None };
@@ -502,8 +516,42 @@ impl AsyncConnection {
                     request.connection_params(),
                 );
                 this_request.id = Some(request_id);
-                let write_res =
-                    Self::timeout(request.timeout_at, write.write_all(&request.as_bytes())).await;
+
+                // If the socket has been sitting idle for a while, we may find that its
+                // actually dead because the server closed it with a FIN.
+                //
+                // In this case the connection is in FIN_WAIT/CLOSE_WAIT, allowing us to send a
+                // fresh request to the server, it just won't actually read whatever it is we send.
+                // To detect this, we need to make sure the socket is still readable before we try
+                // to write a request. This isn't an issue if we have pending requests at the read
+                // stage - if they detect an EOF they'll mark the connection dead as soon as it
+                // EOF's and we won't even get here. If we have no requests waiting to read, we can
+                // detect this by making sure an async socket read simply returns a
+                // `Poll::Pending`. If it returns anything else, either the socket is EOF, or the
+                // server is returning garbage (there's no request to read!).
+                if conn.readable_request_id.load(Ordering::Acquire) == request_id {
+                    if read.is_none() {
+                        read = Some(Self::timeout(request.timeout_at, conn.read.lock()).await?);
+                    }
+                    if let Some(read) = read.as_mut() {
+                        let waker = noop_waker();
+                        let poll =
+                            Pin::new(&mut **read).poll_fill_buf(&mut Context::from_waker(&waker));
+                        if request_id > 0 && poll.is_ready() {
+                            retry_new_connection!(CONNECTION_STILL_READABLE, write);
+                        }
+                    }
+                }
+
+                // Flush after the write: a TLS stream can accept the whole request
+                // while still holding its last records in an internal buffer, and we
+                // would otherwise wait for a response to a request the server never
+                // finished receiving.
+                let write_res = Self::timeout(request.timeout_at, async {
+                    write.write_all(&request.as_bytes()).await?;
+                    write.flush().await
+                })
+                .await;
                 match write_res {
                     Err(e) => {
                         // If we failed to write the request, mark the socket as dead for future
@@ -774,6 +822,8 @@ impl Connection {
             #[cfg(feature = "log")]
             log::trace!("Writing HTTP request.");
             self.stream.write_all(&request.as_bytes())?;
+            // Flush: a TLS stream can hold the tail of the request in its own buffer.
+            self.stream.flush()?;
 
             // Receive response
             #[cfg(feature = "log")]
