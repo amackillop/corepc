@@ -156,3 +156,88 @@ async fn request_retries_after_server_closes_pooled_connection() {
     let bodies = server.bodies.lock().unwrap();
     assert_eq!(&*bodies, &[body.clone(), body]);
 }
+
+/// Reads one request with a `Content-Length` body off `sock` and returns the body, or `None` if
+/// the client closed the connection instead.
+async fn read_body(sock: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 4096];
+    let mut acc: Vec<u8> = Vec::new();
+    loop {
+        if let Some(head_len) = find_double_crlf(&acc) {
+            let end = head_len + content_length(&acc[..head_len]);
+            if acc.len() >= end {
+                return Some(acc[head_len..end].to_vec());
+            }
+        }
+        match sock.read(&mut buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => acc.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// Without a `Connection` header an HTTP/1.1 connection is reused, and one that the server then
+/// closes while idle costs a reconnect, not a failed or repeated request.
+#[tokio::test]
+async fn idle_close_after_implicit_reuse_reconnects() {
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        let (mut sock, _) = listener.accept().await.unwrap();
+        for _ in 0..2 {
+            bodies.push((1, read_body(&mut sock).await.expect("the connection is reused")));
+            sock.write_all(RESPONSE).await.unwrap();
+        }
+        drop(sock);
+        closed_tx.send(()).unwrap();
+        let (mut sock, _) = listener.accept().await.unwrap();
+        bodies.push((2, read_body(&mut sock).await.expect("the new connection is used")));
+        sock.write_all(RESPONSE).await.unwrap();
+        bodies
+    });
+
+    let client = bitreq::Client::new(10);
+    let post = |body: &str| client.send_async(bitreq::post(&url).with_body(body));
+    assert_eq!(post("a").await.unwrap().status_code, 200);
+    assert_eq!(post("b").await.unwrap().status_code, 200);
+    closed_rx.await.unwrap();
+    // Give the server's FIN time to reach the cached connection.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(post("c").await.unwrap().status_code, 200);
+
+    let expected = [(1, b"a".to_vec()), (1, b"b".to_vec()), (2, b"c".to_vec())];
+    assert_eq!(server.await.unwrap(), expected);
+}
+
+/// If the server closes a reused connection after reading a request, it may have acted on it, so
+/// the caller gets the error and the request is not sent again.
+#[tokio::test]
+async fn close_during_reused_request_is_not_retried() {
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        assert_eq!(read_body(&mut sock).await.unwrap(), b"a");
+        sock.write_all(RESPONSE).await.unwrap();
+        assert_eq!(read_body(&mut sock).await.expect("the connection is reused"), b"b");
+        drop(sock);
+        // The next request to arrive must be the caller's own next one, not "b" again.
+        let (mut sock, _) = listener.accept().await.unwrap();
+        assert_eq!(read_body(&mut sock).await.unwrap(), b"c");
+        sock.write_all(RESPONSE).await.unwrap();
+    });
+
+    let client = bitreq::Client::new(10);
+    let post = |body: &str| client.send_async(bitreq::post(&url).with_body(body));
+    assert_eq!(post("a").await.unwrap().status_code, 200);
+    match post("b").await {
+        Err(bitreq::Error::IoError(e)) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+        other => panic!("expected an unexpected EOF, got {other:?}"),
+    }
+    assert_eq!(post("c").await.unwrap().status_code, 200);
+    server.await.unwrap();
+}
