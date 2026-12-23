@@ -32,6 +32,11 @@ use crate::{Error, Method, ResponseLazy};
 #[cfg(feature = "async")]
 const BACKING_READ_BUFFER_LENGTH: usize = 16 * 1024;
 
+/// How long after its last response a connection may still be given a new request. If the path has
+/// died since, the request can time out here and still reach the server later.
+#[cfg(feature = "async")]
+const MAX_IDLE_BEFORE_REUSE: Duration = Duration::from_secs(5);
+
 #[cfg(feature = "async")]
 fn has_connection_option(value: &str, option: &str) -> bool {
     value.split(',').any(|value| value.trim().eq_ignore_ascii_case(option))
@@ -264,6 +269,10 @@ struct AsyncConnectionState {
     /// Defaults to 60 seconds after open to align with nginx's default timeout of 75 seconds, but
     /// can be overridden by the `Keep-Alive` header.
     socket_new_requests_timeout: Mutex<Instant>,
+    /// When the last response was read in full, or `None` before the first. No new request is sent
+    /// once [`MAX_IDLE_BEFORE_REUSE`] has passed since, whatever
+    /// [`Self::socket_new_requests_timeout`] still allows.
+    last_response_at: Mutex<Option<Instant>>,
 }
 
 #[cfg(feature = "async")]
@@ -328,6 +337,7 @@ impl AsyncConnection {
             readable_request_id: AtomicUsize::new(0),
             min_dropped_reader_id: AtomicUsize::new(usize::MAX),
             socket_new_requests_timeout: Mutex::new(Instant::now() + Duration::from_secs(60)),
+            last_response_at: Mutex::new(None),
         }))))
     }
 
@@ -509,7 +519,12 @@ impl AsyncConnection {
                 };
 
                 let socket_timeout = *conn.socket_new_requests_timeout.lock().unwrap();
-                let socket_timed_out = Instant::now() > socket_timeout;
+                let idled_out = conn
+                    .last_response_at
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|at| at.elapsed() >= MAX_IDLE_BEFORE_REUSE);
+                let socket_timed_out = idled_out || Instant::now() > socket_timeout;
 
                 let permit_acquired = conn.permits.fetch_sub(1, Ordering::Relaxed) > 0;
                 if !permit_acquired || socket_timed_out {
@@ -633,6 +648,8 @@ impl AsyncConnection {
                     request.config.max_body_size,
                 )
                 .await?;
+
+                *conn.last_response_at.lock().unwrap() = Some(Instant::now());
 
                 let connection = response.headers.get("connection");
                 let received_close =
