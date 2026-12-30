@@ -646,6 +646,7 @@ impl AsyncConnection {
                     request.config.max_headers_size,
                     request.config.max_status_line_len,
                     request.config.max_body_size,
+                    request.config.max_error_body_size,
                 )
                 .await?;
 
@@ -867,6 +868,7 @@ impl Connection {
                 request.config.max_headers_size,
                 request.config.max_status_line_len,
                 request.config.max_body_size,
+                request.config.max_error_body_size,
             )?;
             handle_redirects(request, response)
         })

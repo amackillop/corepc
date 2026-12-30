@@ -25,6 +25,49 @@ pub(crate) enum HttpVersion {
     Other,
 }
 
+/// The limit that applies to one response body, chosen from its status code.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BodyLimit {
+    Body(usize),
+    ErrorBody { status: i32, limit: usize },
+}
+
+#[cfg(feature = "std")]
+impl BodyLimit {
+    fn new(
+        status: i32,
+        max_body_size: Option<usize>,
+        max_error_body_size: Option<usize>,
+    ) -> Option<BodyLimit> {
+        match max_error_body_size {
+            Some(limit)
+                if !(200..300).contains(&status)
+                    && max_body_size.map_or(true, |max| limit <= max) =>
+                Some(BodyLimit::ErrorBody { status, limit }),
+            _ => max_body_size.map(BodyLimit::Body),
+        }
+    }
+
+    fn check(self, size: usize) -> Result<(), Error> {
+        match self {
+            BodyLimit::Body(limit) if size > limit => Err(Error::BodyOverflow),
+            BodyLimit::ErrorBody { status, limit } if size > limit =>
+                Err(Error::ErrorBodyOverflow { status, limit }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Rejects a declared body length before any of the body is read. Only error bodies are
+    /// rejected up front.
+    fn check_declared(self, size: usize) -> Result<(), Error> {
+        match self {
+            BodyLimit::Body(_) => Ok(()),
+            BodyLimit::ErrorBody { .. } => self.check(size),
+        }
+    }
+}
+
 /// An HTTP response.
 ///
 /// Returned by [`Request::send`](struct.Request.html#method.send).
@@ -60,18 +103,11 @@ pub struct Response {
 
 impl Response {
     #[cfg(feature = "std")]
-    pub(crate) fn create(
-        mut parent: ResponseLazy,
-        is_head: bool,
-        max_body_size: Option<usize>,
-    ) -> Result<Response, Error> {
+    pub(crate) fn create(mut parent: ResponseLazy, is_head: bool) -> Result<Response, Error> {
         let mut body = Vec::new();
         if !is_head && parent.status_code != 204 && parent.status_code != 304 {
             for byte in &mut parent {
                 let (byte, length) = byte?;
-                if max_body_size.is_some_and(|max| body.len().saturating_add(length) > max) {
-                    return Err(Error::BodyOverflow);
-                }
                 body.reserve(length);
                 body.push(byte);
             }
@@ -95,6 +131,7 @@ impl Response {
         max_headers_size: Option<usize>,
         max_status_line_len: Option<usize>,
         max_body_size: Option<usize>,
+        max_error_body_size: Option<usize>,
     ) -> Result<(Response, HttpVersion), Error> {
         use HttpStreamState::*;
 
@@ -107,29 +144,30 @@ impl Response {
             max_trailing_headers_size,
         } = read_metadata_async(&mut stream, max_headers_size, max_status_line_len).await?;
 
+        let limit = BodyLimit::new(status_code, max_body_size, max_error_body_size);
         let mut body = Vec::new();
         if !is_head && status_code != 204 && status_code != 304 {
             match state {
                 EndOnClose => {
                     while let Some(byte_result) = read_until_closed_async(&mut stream).await {
                         let (byte, length) = byte_result?;
-                        if max_body_size.is_some_and(|max| body.len().saturating_add(length) > max)
-                        {
-                            return Err(Error::BodyOverflow);
+                        if let Some(limit) = limit {
+                            limit.check(body.len().saturating_add(length))?;
                         }
                         body.reserve(length);
                         body.push(byte);
                     }
                 }
                 ContentLength(mut length) => {
+                    if let Some(limit) = limit {
+                        limit.check_declared(length)?;
+                    }
                     while let Some(byte_result) =
                         read_with_content_length_async(&mut stream, &mut length).await
                     {
                         let (byte, expected_length) = byte_result?;
-                        if max_body_size
-                            .is_some_and(|max| body.len().saturating_add(expected_length) > max)
-                        {
-                            return Err(Error::BodyOverflow);
+                        if let Some(limit) = limit {
+                            limit.check(body.len().saturating_add(expected_length))?;
                         }
                         body.reserve(expected_length);
                         body.push(byte);
@@ -147,9 +185,8 @@ impl Response {
                     .await
                     {
                         let (byte, length) = byte_result?;
-                        if max_body_size.is_some_and(|max| body.len().saturating_add(length) > max)
-                        {
-                            return Err(Error::BodyOverflow);
+                        if let Some(limit) = limit {
+                            limit.check(body.len().saturating_add(length))?;
                         }
                         body.reserve(length);
                         body.push(byte);
@@ -321,7 +358,7 @@ pub struct ResponseLazy {
     stream: HttpStreamBytes,
     state: HttpStreamState,
     max_trailing_headers_size: Option<usize>,
-    max_body_size: Option<usize>,
+    body_limit: Option<BodyLimit>,
     bytes_read: usize,
 }
 
@@ -335,6 +372,7 @@ impl ResponseLazy {
         max_headers_size: Option<usize>,
         max_status_line_len: Option<usize>,
         max_body_size: Option<usize>,
+        max_error_body_size: Option<usize>,
     ) -> Result<ResponseLazy, Error> {
         let mut stream = BufReader::with_capacity(BACKING_READ_BUFFER_LENGTH, stream).bytes();
         let ResponseMetadata {
@@ -354,7 +392,7 @@ impl ResponseLazy {
             stream,
             state,
             max_trailing_headers_size,
-            max_body_size,
+            body_limit: BodyLimit::new(status_code, max_body_size, max_error_body_size),
             bytes_read: 0,
         })
     }
@@ -371,7 +409,7 @@ impl ResponseLazy {
             state: HttpStreamState::EndOnClose,
             max_trailing_headers_size: None,
             // Body was already fully loaded and size-checked by send_async
-            max_body_size: None,
+            body_limit: None,
             bytes_read: 0,
         }
     }
@@ -383,6 +421,11 @@ impl Iterator for ResponseLazy {
 
     fn next(&mut self) -> Option<Self::Item> {
         use HttpStreamState::*;
+        if let (Some(limit), ContentLength(remaining)) = (self.body_limit, &self.state) {
+            if let Err(err) = limit.check_declared(self.bytes_read.saturating_add(*remaining)) {
+                return Some(Err(err));
+            }
+        }
         let result = match self.state {
             EndOnClose => read_until_closed(&mut self.stream),
             ContentLength(ref mut length) => read_with_content_length(&mut self.stream, length),
@@ -399,8 +442,10 @@ impl Iterator for ResponseLazy {
 
         // Check body size limit before returning the byte
         if let Some(Ok((_, expected_length))) = &result {
-            if self.max_body_size.is_some_and(|max| self.bytes_read + expected_length > max) {
-                return Some(Err(Error::BodyOverflow));
+            if let Some(limit) = self.body_limit {
+                if let Err(err) = limit.check(self.bytes_read.saturating_add(*expected_length)) {
+                    return Some(Err(err));
+                }
             }
             self.bytes_read += 1;
         }
@@ -782,4 +827,49 @@ fn parse_header(mut line: String) -> Option<(String, String)> {
         return Some((line, value));
     }
     None
+}
+
+#[cfg(all(test, feature = "std"))]
+mod body_limit_tests {
+    use super::BodyLimit;
+    use crate::Error;
+
+    const ERROR_500: BodyLimit = BodyLimit::ErrorBody { status: 500, limit: 10 };
+
+    #[test]
+    fn error_cap_applies_outside_2xx_only() {
+        for status in [200, 204, 299] {
+            assert_eq!(BodyLimit::new(status, Some(100), Some(10)), Some(BodyLimit::Body(100)));
+            assert_eq!(BodyLimit::new(status, None, Some(10)), None);
+        }
+        for status in [100, 199, 300, 404, 500] {
+            let expected = Some(BodyLimit::ErrorBody { status, limit: 10 });
+            assert_eq!(BodyLimit::new(status, Some(100), Some(10)), expected);
+            assert_eq!(BodyLimit::new(status, None, Some(10)), expected);
+        }
+    }
+
+    #[test]
+    fn smaller_limit_wins() {
+        assert_eq!(BodyLimit::new(500, Some(9), Some(10)), Some(BodyLimit::Body(9)));
+        assert_eq!(BodyLimit::new(500, Some(10), Some(10)), Some(ERROR_500));
+        assert_eq!(BodyLimit::new(500, Some(9), None), Some(BodyLimit::Body(9)));
+    }
+
+    #[test]
+    fn limit_is_inclusive() {
+        assert!(ERROR_500.check(10).is_ok());
+        assert!(matches!(
+            ERROR_500.check(11),
+            Err(Error::ErrorBodyOverflow { status: 500, limit: 10 })
+        ));
+        assert!(BodyLimit::Body(10).check(10).is_ok());
+        assert!(matches!(BodyLimit::Body(10).check(11), Err(Error::BodyOverflow)));
+    }
+
+    #[test]
+    fn only_error_bodies_are_rejected_up_front() {
+        assert!(BodyLimit::Body(10).check_declared(11).is_ok());
+        assert!(matches!(ERROR_500.check_declared(11), Err(Error::ErrorBodyOverflow { .. })));
+    }
 }

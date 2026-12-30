@@ -78,6 +78,14 @@ pub enum Error {
     /// The response body size surpasses
     /// [Request::with_max_body_size](crate::request::Request::with_max_body_size).
     BodyOverflow,
+    /// The body of a non-2xx response surpasses
+    /// [Request::with_max_error_body_size](crate::request::Request::with_max_error_body_size).
+    ErrorBodyOverflow {
+        /// The status code of the response.
+        status: i32,
+        /// The limit which was surpassed, in bytes.
+        limit: usize,
+    },
     // TODO: Uncomment these two for 3.0
     // /// The URL does not start with http:// or https://.
     // InvalidProtocol,
@@ -126,6 +134,7 @@ impl fmt::Display for Error {
             #[cfg(feature = "proxy")]
             InvalidProxyCreds => write!(f, "the provided proxy credentials are invalid"),
             BodyOverflow => write!(f, "the response body size surpassed max_body_size"),
+            ErrorBodyOverflow { status, limit } => write!(f, "the body of the response with status {} surpassed max_error_body_size of {} bytes", status, limit),
             // TODO: Uncomment these two for 3.0
             // InvalidProtocol => write!(f, "the url does not start with http:// or https://"),
             // InvalidProtocolInRedirect => write!(f, "got redirected to an absolute url which does not start with http:// or https://"),
